@@ -123,10 +123,10 @@ export default function UserDashboard({ user }) {
     },
     {
       id: 'camera_writing',
-      title: 'Escritura con Cámara (Shodō)',
-      iconName: 'camera',
+      title: 'Escritura y Shodō',
+      iconName: 'pencil',
       badgeColor: 'bg-[#ebf6f7] text-[#15666d] border-[#bfe2e5]',
-      description: 'Practica Hiragana y Katakana en papel o tapete con tu cámara.',
+      description: 'Practica Hiragana y Katakana dibujando o con tu cámara.',
       to: '/escritura',
     },
   ];

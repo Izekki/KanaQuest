@@ -15,6 +15,7 @@ interface KanaStrokeGuideSvgProps {
   showEndings?: boolean;
   focusedStroke?: number | null;
   focusedEnding?: StrokeEnding | null;
+  animNonce?: number;
   isRevealedOverlay?: boolean;
 }
 
@@ -84,6 +85,7 @@ export function KanaStrokeGuideSvg({
   showEndings = true,
   focusedStroke = null,
   focusedEnding = null,
+  animNonce = 0,
   isRevealedOverlay = false,
 }: KanaStrokeGuideSvgProps) {
   const uid = useId().replace(/:/g, '');
@@ -99,6 +101,7 @@ export function KanaStrokeGuideSvg({
     const strokes = kana.normal.slice(0, visibleCount);
     return (
       <svg
+        key={`n-${kana.char}-${animNonce}-${visibleCount}-${partialFirstStroke}`}
         viewBox="0 0 109 109"
         className="absolute inset-0 h-full w-full pointer-events-none"
         aria-hidden="true"
@@ -108,22 +111,36 @@ export function KanaStrokeGuideSvg({
           const isFocused = focusedStroke === idx;
           const isDimmed = focusedStroke !== null && focusedStroke !== idx;
           const opacity = isRevealedOverlay
-            ? isDimmed ? 0.14 : 0.56
-            : isFocused ? 0.72 : isDimmed ? 0.12 : 0.36;
+            ? isDimmed ? 0.14 : 0.45
+            : isFocused ? 0.65 : isDimmed ? 0.1 : 0.24;
 
           return (
-            <path
-              key={`n-${idx}`}
-              d={stroke.d}
-              pathLength={100}
-              fill="none"
-              stroke={isFocused ? '#6b2832' : baseColor}
-              strokeWidth={isFocused ? 5.2 : 4.3}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeDasharray={isPartial ? '36 100' : undefined}
-              opacity={opacity}
-            />
+            <g key={`n-${idx}`}>
+              <path
+                d={stroke.d}
+                pathLength={100}
+                fill="none"
+                stroke={isFocused ? '#6b2832' : baseColor}
+                strokeWidth={isFocused ? 5.2 : 4.3}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray={isPartial ? '36 100' : undefined}
+                opacity={opacity}
+              />
+              {animNonce > 0 && (focusedStroke === null || isFocused) && (
+                <path
+                  d={stroke.d}
+                  pathLength={100}
+                  fill="none"
+                  stroke={isFocused || isRevealedOverlay ? '#6b2832' : baseColor}
+                  strokeWidth={4.7}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  className={isPartial ? 'kq-stroke-normal-partial' : 'kq-stroke-normal'}
+                  style={{ animationDelay: `${(focusedStroke !== null ? 0 : idx) * 0.52}s` }}
+                />
+              )}
+            </g>
           );
         })}
 
@@ -160,6 +177,7 @@ export function KanaStrokeGuideSvg({
   const strokes = kana.shodo.slice(0, visibleCount);
   return (
     <svg
+      key={`s-${kana.char}-${animNonce}-${visibleCount}-${partialFirstStroke}`}
       viewBox="0 0 1024 1024"
       className="absolute inset-0 h-full w-full pointer-events-none"
       aria-hidden="true"
@@ -184,8 +202,9 @@ export function KanaStrokeGuideSvg({
 
         const fill = isFocused || endingMatch ? ENDING_INFO[stroke.ending].color : baseColor;
         const opacity = isRevealedOverlay
-          ? isDimmed ? 0.12 : 0.48
-          : isFocused || endingMatch ? 0.62 : isDimmed ? 0.1 : 0.3;
+          ? isDimmed ? 0.12 : 0.42
+          : isFocused || endingMatch ? 0.55 : isDimmed ? 0.08 : 0.22;
+        const delaySec = (focusedStroke !== null ? 0 : sIdx) * 0.6;
 
         return (
           <g key={`sh-${sIdx}`}>
@@ -199,12 +218,42 @@ export function KanaStrokeGuideSvg({
                 strokeWidth={165}
                 strokeLinecap="round"
                 strokeDasharray="1180 3333"
-                opacity={0.44}
+                opacity={0.36}
               />
             ) : (
               stroke.segments.map((seg, segIdx) => (
                 <path key={`g-${sIdx}-${segIdx}`} d={seg.outline} fill={fill} opacity={opacity} />
               ))
+            )}
+            {animNonce > 0 && !isDimmed && (
+              isPartial ? (
+                <path
+                  d={stroke.segments[0].median}
+                  pathLength={3333}
+                  clipPath={`url(#${uid}-c-${sIdx}-0)`}
+                  fill="none"
+                  stroke={fill}
+                  strokeWidth={165}
+                  strokeLinecap="round"
+                  className="kq-stroke-shodo-partial"
+                  style={{ animationDelay: `${delaySec}s` }}
+                />
+              ) : (
+                stroke.segments.map((seg, segIdx) => (
+                  <path
+                    key={`a-${sIdx}-${segIdx}`}
+                    d={seg.median}
+                    pathLength={3333}
+                    clipPath={`url(#${uid}-c-${sIdx}-${segIdx})`}
+                    fill="none"
+                    stroke={fill}
+                    strokeWidth={165}
+                    strokeLinecap="round"
+                    className="kq-stroke-shodo"
+                    style={{ animationDelay: `${delaySec}s` }}
+                  />
+                ))
+              )
             )}
           </g>
         );

@@ -266,3 +266,52 @@ body {
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background: #a87880;
 }
+
+/* Kana Writing Studio stroke-order guide animations */
+.kq-stroke-normal {
+  stroke-dasharray: 100 100;
+  stroke-dashoffset: 100;
+  animation: kqDrawNormal 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.kq-stroke-normal-partial {
+  stroke-dasharray: 36 100;
+  stroke-dashoffset: 36;
+  animation: kqDrawNormalPartial 0.72s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.kq-stroke-shodo {
+  stroke-dasharray: 3340 3340;
+  stroke-dashoffset: 3340;
+  animation: kqDrawShodo 0.92s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.kq-stroke-shodo-partial {
+  stroke-dasharray: 1180 3333;
+  stroke-dashoffset: 1180;
+  animation: kqDrawShodoPartial 0.78s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes kqDrawNormal {
+  0% { stroke-dashoffset: 100; opacity: 0.88; }
+  72% { stroke-dashoffset: 0; opacity: 0.82; }
+  100% { stroke-dashoffset: 0; opacity: 0.34; }
+}
+
+@keyframes kqDrawNormalPartial {
+  0% { stroke-dashoffset: 36; opacity: 0.88; }
+  72% { stroke-dashoffset: 0; opacity: 0.82; }
+  100% { stroke-dashoffset: 0; opacity: 0.36; }
+}
+
+@keyframes kqDrawShodo {
+  0% { stroke-dashoffset: 3340; opacity: 0.88; }
+  72% { stroke-dashoffset: 0; opacity: 0.82; }
+  100% { stroke-dashoffset: 0; opacity: 0.32; }
+}
+
+@keyframes kqDrawShodoPartial {
+  0% { stroke-dashoffset: 1180; opacity: 0.88; }
+  72% { stroke-dashoffset: 0; opacity: 0.82; }
+  100% { stroke-dashoffset: 0; opacity: 0.36; }
+}
