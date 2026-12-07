@@ -20,6 +20,7 @@ const navItems = [
   { to: '/game', label: 'Aprender' },
   { to: '/pair-match', label: 'Par-Parejas' },
   { to: '/sentence-builder', label: 'Constructor' },
+  { to: '/escritura', label: 'Escritura' },
   { to: '/vocabulary', label: 'Vocabulario' },
 ];
 
