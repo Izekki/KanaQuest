@@ -121,6 +121,14 @@ export default function UserDashboard({ user }) {
       description: 'Arrastra y ordena fichas para formar frases reales.',
       to: '/constructor',
     },
+    {
+      id: 'camera_writing',
+      title: 'Escritura con Cámara (Shodō)',
+      iconName: 'camera',
+      badgeColor: 'bg-[#ebf6f7] text-[#15666d] border-[#bfe2e5]',
+      description: 'Practica Hiragana y Katakana en papel o tapete con tu cámara.',
+      to: '/escritura',
+    },
   ];
 
   return (

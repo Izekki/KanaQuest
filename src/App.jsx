@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { Route, Routes } from 'react-router-dom';
 import AppLayout from './components/layout/AppLayout';
 import Card from './components/ui/Card';
@@ -15,6 +16,8 @@ import ProfilePage from './pages/Profile/ProfilePage';
 import SentenceBuilderPage from './pages/SentenceBuilder/SentenceBuilderPage';
 import PairMatchPage from './pages/PairMatch/PairMatchPage';
 import AdminFeedbackPage from './pages/Admin/AdminFeedbackPage';
+
+const CameraPracticePage = lazy(() => import('./pages/CameraPractice/CameraPracticePage'));
 import TermsPage from './pages/Legal/TermsPage';
 import PrivacyPage from './pages/Legal/PrivacyPage';
 import CookiesPage from './pages/Legal/CookiesPage';
@@ -73,6 +76,26 @@ export default function App() {
           element={
             <ProtectedRoute>
               <SentenceBuilderPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/escritura"
+          element={
+            <ProtectedRoute>
+              <Suspense fallback={null}>
+                <CameraPracticePage />
+              </Suspense>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/shodo"
+          element={
+            <ProtectedRoute>
+              <Suspense fallback={null}>
+                <CameraPracticePage />
+              </Suspense>
             </ProtectedRoute>
           }
         />
