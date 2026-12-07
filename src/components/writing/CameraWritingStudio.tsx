@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Icon from '../ui/Icon';
+import { KanaDrawingCanvas, type KanaDrawingCanvasHandle } from './KanaDrawingCanvas';
 import { KanaStrokeGuideSvg } from './KanaStrokeGuideSvg';
 import { KanaSyllabaryDeck } from './KanaSyllabaryDeck';
 import {
@@ -32,7 +33,9 @@ import {
   type LiveCameraMetrics,
 } from '../../utils/cameraVision';
 
+type InputSource = 'canvas' | 'camera';
 type ViewKind = 'desk' | 'paper' | 'ink';
+type GuideVisibility = 'full' | 'first' | 'hidden';
 
 interface SavedCameraConfig {
   rotation: number;
@@ -53,6 +56,7 @@ interface SavedCameraConfig {
   corners: CornerPoint[];
 }
 
+const STORAGE_INPUT_KEY = 'kanaquest-writing-input-v1';
 const STORAGE_CONFIG_KEY = 'kanaquest-camera-writing-config-v1';
 const STORAGE_PRACTICED_KEY = 'kanaquest-camera-writing-practiced-v1';
 const SESSION_BETA_TOAST_KEY = 'kanaquest-writing-beta-toast-v1';
@@ -81,6 +85,15 @@ const DEFAULT_CONFIG: SavedCameraConfig = {
   activeCell: [0, 0],
   corners: DEFAULT_CORNERS,
 };
+
+function loadInputSource(): InputSource {
+  try {
+    const saved = localStorage.getItem(STORAGE_INPUT_KEY);
+    return saved === 'camera' ? 'camera' : 'canvas';
+  } catch {
+    return 'canvas';
+  }
+}
 
 function loadConfig(): SavedCameraConfig {
   try {
@@ -128,6 +141,7 @@ function speakKana(char: string) {
 
 export function CameraWritingStudio() {
   const navigate = useNavigate();
+  const [inputSource, setInputSource] = useState<InputSource>(loadInputSource);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.matchMedia('(max-width: 1023px)').matches : false
   );
@@ -167,12 +181,18 @@ export function CameraWritingStudio() {
   const [focusedStroke, setFocusedStroke] = useState<number | null>(null);
   const [focusedEnding, setFocusedEnding] = useState<StrokeEnding | null>(null);
   const [showEndings, setShowEndings] = useState<boolean>(true);
+  const [guideMode, setGuideMode] = useState<GuideVisibility>('full');
   const [showGhostOnPaper, setShowGhostOnPaper] = useState<boolean>(true);
+  const [animNonce, setAnimNonce] = useState<number>(0);
+  const [drawnStrokes, setDrawnStrokes] = useState<number>(0);
+  const [mobileShowDeck, setMobileShowDeck] = useState<boolean>(false);
 
   // Camera calibration & view state
   const [config, setConfig] = useState<SavedCameraConfig>(loadConfig);
   const [view, setView] = useState<ViewKind>('desk');
-  const [rightPanel, setRightPanel] = useState<'calibrate' | 'deck' | 'result'>('calibrate');
+  const [rightPanel, setRightPanel] = useState<'calibrate' | 'deck' | 'result'>(() =>
+    loadInputSource() === 'camera' ? 'calibrate' : 'deck'
+  );
   const [metrics, setMetrics] = useState<LiveCameraMetrics | null>(null);
   const [compareResult, setCompareResult] = useState<CompareHandwritingResult | null>(null);
   const [resultTab, setResultTab] = useState<'overlay' | 'ink'>('overlay');
@@ -180,6 +200,7 @@ export function CameraWritingStudio() {
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<number | null>(null);
 
+  const drawingCanvasRef = useRef<KanaDrawingCanvasHandle | null>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const orientedCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const frameBoxRef = useRef<HTMLDivElement | null>(null);
@@ -194,7 +215,22 @@ export function CameraWritingStudio() {
   viewRef.current = view;
   isMobileRef.current = isMobileViewport;
 
-  // Responsive viewport watcher (desktop C920 studio vs simplified 2-button mobile rear-camera scanner)
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_INPUT_KEY, inputSource);
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [inputSource]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(config));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [config]);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const mq = window.matchMedia('(max-width: 1023px)');
@@ -203,7 +239,6 @@ export function CameraWritingStudio() {
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Show non-intrusive beta warning toast once per session and auto-dismiss after 7.5s
   useEffect(() => {
     if (!showBetaToast) return;
     try {
@@ -214,14 +249,6 @@ export function CameraWritingStudio() {
     const timer = window.setTimeout(() => setShowBetaToast(false), 7500);
     return () => window.clearTimeout(timer);
   }, [showBetaToast]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(config));
-    } catch {
-      // Ignore storage quota issues
-    }
-  }, [config]);
 
   useEffect(() => {
     return () => {
@@ -241,15 +268,37 @@ export function CameraWritingStudio() {
   const hasGrid = config.gridCols > 1 || config.gridRows > 1;
   const totalStrokes = activeKana.shodo.length;
   const isChallengeUnrevealed = challenge !== null && !challenge.revealed;
+  const isChallengeRevealed = challenge !== null && challenge.revealed;
   const isFocusMode = challenge !== null;
 
-  const visibleGuideCount = isChallengeUnrevealed
-    ? Math.min(challenge.hintStrokes, totalStrokes)
-    : showGhostOnPaper
-      ? totalStrokes
-      : 0;
-  const partialFirstStroke =
-    isChallengeUnrevealed && totalStrokes === 1 && challenge.hintStrokes === 1;
+  // Guide stroke count logic shared across Lienzo and Cámara
+  let visibleGuideCount = totalStrokes;
+  let partialFirstStroke = false;
+  if (challenge !== null) {
+    if (challenge.revealed) {
+      visibleGuideCount = totalStrokes;
+      partialFirstStroke = false;
+    } else {
+      visibleGuideCount = Math.min(challenge.hintStrokes, totalStrokes);
+      partialFirstStroke = totalStrokes === 1 && challenge.hintStrokes === 1;
+    }
+  } else if (inputSource === 'canvas') {
+    if (guideMode === 'hidden') {
+      visibleGuideCount = 0;
+    } else if (guideMode === 'first') {
+      visibleGuideCount = 1;
+      partialFirstStroke = totalStrokes === 1;
+    } else {
+      visibleGuideCount = totalStrokes;
+    }
+  } else {
+    visibleGuideCount = showGhostOnPaper ? totalStrokes : 0;
+  }
+
+  const clearDrawingCanvas = useCallback(() => {
+    drawingCanvasRef.current?.clear();
+    setDrawnStrokes(0);
+  }, []);
 
   const markPracticed = useCallback((char: string) => {
     setPracticedChars((prev) => {
@@ -264,6 +313,23 @@ export function CameraWritingStudio() {
       return next;
     });
   }, []);
+
+  const handleInputSourceChange = (next: InputSource) => {
+    if (next === inputSource) return;
+    if (next === 'canvas') {
+      stopCamera();
+      setMetrics(null);
+      setRightPanel('deck');
+    } else {
+      clearDrawingCanvas();
+      setRightPanel('calibrate');
+    }
+    setCompareResult(null);
+    setStatusNote(null);
+    setCamError(null);
+    setMobileShowDeck(false);
+    setInputSource(next);
+  };
 
   const updateConfig = useCallback(
     (patch: Partial<SavedCameraConfig>, hwDebounced = false) => {
@@ -310,7 +376,6 @@ export function CameraWritingStudio() {
     [applyHardwareControls, camActive]
   );
 
-  // Grab a crisp oriented ImageData snapshot from the live <video>
   const captureOrientedImageData = useCallback((applyEnhance = true): ImageData | null => {
     const video = videoRef.current;
     if (!video || video.readyState < 2 || !video.videoWidth) return null;
@@ -347,9 +412,9 @@ export function CameraWritingStudio() {
     return ctx.getImageData(0, 0, dims.width, dims.height);
   }, [videoRef]);
 
-  // Real-time client-side render & telemetry loop (~20 fps render, ~2.2 Hz telemetry)
+  // Real-time client-side camera render & telemetry loop
   useEffect(() => {
-    if (!camActive) {
+    if (inputSource !== 'camera' || !camActive) {
       prevCellGrayRef.current = null;
       stableInkTicksRef.current = 0;
       return;
@@ -361,7 +426,7 @@ export function CameraWritingStudio() {
 
     const tick = (now: number) => {
       rafId = window.requestAnimationFrame(tick);
-      if (now - lastRender < 45) return; // ~22 fps calm refresh
+      if (now - lastRender < 45) return;
       lastRender = now;
 
       const video = videoRef.current;
@@ -439,7 +504,6 @@ export function CameraWritingStudio() {
         outCtx.putImageData(finalImg, 0, 0);
       }
 
-      // Compute telemetry every ~450ms (truthful optical focus on full mat + active cell ink)
       if (now - lastMetric >= 450) {
         lastMetric = now;
         const rawSrc = captureOrientedImageData(false);
@@ -471,9 +535,9 @@ export function CameraWritingStudio() {
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [camActive, captureOrientedImageData, videoRef]);
+  }, [camActive, captureOrientedImageData, inputSource, videoRef]);
 
-  const handleStart = async () => {
+  const handleStartCamera = async () => {
     setBusyAction('start');
     setStatusNote(null);
     const ok = await startCamera({
@@ -492,7 +556,7 @@ export function CameraWritingStudio() {
     setBusyAction(null);
   };
 
-  const handleStop = () => {
+  const handleStopCamera = () => {
     stopCamera();
     setMetrics(null);
     setStatusNote(null);
@@ -591,30 +655,43 @@ export function CameraWritingStudio() {
     setRightPanel((prev) => (prev === 'result' ? 'deck' : prev));
   };
 
+  // Unified compare handler: works on BOTH Lienzo (finger/mouse/stylus) AND Cámara!
   const handleCompare = useCallback(async () => {
-    if (!camActive) return;
     setBusyAction('compare');
     setCamError(null);
     try {
-      const src = captureOrientedImageData(true);
-      if (!src) throw new Error('Esperando imagen de la cámara…');
-      const mobile = isMobileRef.current;
-      const warped = warpCellImageData(
-        src,
-        mobile ? MOBILE_SCAN_CORNERS : config.corners,
-        mobile ? 1 : config.gridCols,
-        mobile ? 1 : config.gridRows,
-        mobile ? 0 : config.activeCell[0],
-        mobile ? 0 : config.activeCell[1],
-        512
-      );
-      if (!mobile && config.sharpen > 0) applySharpenInPlace(warped, config.sharpen);
+      let paperImg: ImageData | null = null;
+      let sensitivity = 20;
+      let ignoreRed = false;
+
+      if (inputSource === 'canvas') {
+        paperImg = drawingCanvasRef.current?.exportPaperImageData(512) ?? null;
+        if (!paperImg) throw new Error('Dibuja un carácter antes de comparar.');
+      } else {
+        if (!camActive) return;
+        const src = captureOrientedImageData(true);
+        if (!src) throw new Error('Esperando imagen de la cámara…');
+        const mobile = isMobileRef.current;
+        paperImg = warpCellImageData(
+          src,
+          mobile ? MOBILE_SCAN_CORNERS : config.corners,
+          mobile ? 1 : config.gridCols,
+          mobile ? 1 : config.gridRows,
+          mobile ? 0 : config.activeCell[0],
+          mobile ? 0 : config.activeCell[1],
+          512
+        );
+        if (!mobile && config.sharpen > 0) applySharpenInPlace(paperImg, config.sharpen);
+        sensitivity = config.inkSensitivity;
+        ignoreRed = config.ignoreRed;
+      }
+
       const refMask = await rasterizeKanaReferenceMask(activeKana, mode, 512);
       const res = compareHandwritingMasks(
-        warped,
+        paperImg,
         refMask,
-        config.inkSensitivity,
-        config.ignoreRed,
+        sensitivity,
+        ignoreRed,
         mode === 'shodo' ? 23 : 19
       );
       setCompareResult(res);
@@ -643,15 +720,23 @@ export function CameraWritingStudio() {
     config.ignoreRed,
     config.inkSensitivity,
     config.sharpen,
+    inputSource,
     markPracticed,
     mode,
     setCamError,
     totalStrokes,
   ]);
 
-  // Mobile auto-scan: gently evaluates when phone is held steady over written ink (~1.4s)
+  // Mobile rear-camera auto-scan when held steady over written ink (~1.4s)
   useEffect(() => {
-    if (!isMobileViewport || !camActive || compareResult !== null || busyAction !== null || !metrics) {
+    if (
+      inputSource !== 'camera' ||
+      !isMobileViewport ||
+      !camActive ||
+      compareResult !== null ||
+      busyAction !== null ||
+      !metrics
+    ) {
       stableInkTicksRef.current = 0;
       return;
     }
@@ -664,19 +749,22 @@ export function CameraWritingStudio() {
     } else {
       stableInkTicksRef.current = 0;
     }
-  }, [busyAction, camActive, compareResult, handleCompare, isMobileViewport, metrics]);
+  }, [busyAction, camActive, compareResult, handleCompare, inputSource, isMobileViewport, metrics]);
 
-  const handleMobileRandom = async () => {
-    if (!camActive) {
-      await handleStart();
-    }
-    handleRandom();
-  };
-
-  const handleExitMobile = () => {
-    stopCamera();
-    navigate('/');
-  };
+  const handleSelectKana = useCallback(
+    (item: KanaStrokeItem) => {
+      setActiveChar(item.char);
+      setChallenge(null);
+      setCompareResult(null);
+      setFocusedStroke(null);
+      setFocusedEnding(null);
+      setAnimNonce(0);
+      setMobileShowDeck(false);
+      clearDrawingCanvas();
+      setRightPanel((prev) => (prev === 'result' ? 'deck' : prev));
+    },
+    [clearDrawingCanvas]
+  );
 
   const handleScriptChange = (nextScript: ScriptType) => {
     if (nextScript === script) return;
@@ -689,6 +777,8 @@ export function CameraWritingStudio() {
     setRightPanel((prev) => (prev === 'result' ? 'deck' : prev));
     setFocusedStroke(null);
     setFocusedEnding(null);
+    setAnimNonce(0);
+    clearDrawingCanvas();
   };
 
   const handleGroupChange = (nextGroup: GroupFilter) => {
@@ -699,6 +789,7 @@ export function CameraWritingStudio() {
       setActiveChar(nextPool[0].char);
       setChallenge(null);
       setCompareResult(null);
+      clearDrawingCanvas();
     }
   };
 
@@ -709,10 +800,11 @@ export function CameraWritingStudio() {
       setActiveChar(nextPool[0].char);
       setChallenge(null);
       setCompareResult(null);
+      clearDrawingCanvas();
     }
   };
 
-  const handleRandom = () => {
+  const handleRandom = useCallback(() => {
     if (activePool.length === 0) return;
     const candidates =
       activePool.length > 1
@@ -724,10 +816,77 @@ export function CameraWritingStudio() {
     setCompareResult(null);
     setFocusedStroke(null);
     setFocusedEnding(null);
-    if (camActive) setView('paper');
+    setMobileShowDeck(false);
+    clearDrawingCanvas();
+    setAnimNonce((n) => n + 1);
+    if (inputSource === 'camera' && camActive) setView('paper');
+  }, [activeChar, activePool, camActive, clearDrawingCanvas, inputSource]);
+
+  const handleAnimate = useCallback(() => {
+    if (visibleGuideCount === 0) setGuideMode('full');
+    setFocusedEnding(null);
+    setAnimNonce((n) => n + 1);
+  }, [visibleGuideCount]);
+
+  const cycleGuideMode = () => {
+    setChallenge(null);
+    setFocusedStroke(null);
+    setGuideMode((prev) => (prev === 'full' ? 'first' : prev === 'first' ? 'hidden' : 'full'));
   };
 
-  // Drag 4 corners on pixel-exact Desk canvas
+  // Keyboard shortcuts on desktop Lienzo mode
+  useEffect(() => {
+    if (inputSource !== 'canvas' || isMobileViewport) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'r') {
+        e.preventDefault();
+        handleRandom();
+      } else if (e.code === 'Space') {
+        e.preventDefault();
+        handleAnimate();
+      } else if (key === 'z') {
+        e.preventDefault();
+        drawingCanvasRef.current?.undo();
+      } else if (key === 'c' || e.key === 'Escape') {
+        e.preventDefault();
+        clearDrawingCanvas();
+        setCompareResult(null);
+        setRightPanel((prev) => (prev === 'result' ? 'deck' : prev));
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        if (drawnStrokes > 0) void handleCompare();
+        else if (isChallengeUnrevealed) setChallenge({ revealed: true, hintStrokes: totalStrokes });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    clearDrawingCanvas,
+    drawnStrokes,
+    handleAnimate,
+    handleCompare,
+    handleRandom,
+    inputSource,
+    isChallengeUnrevealed,
+    isMobileViewport,
+    totalStrokes,
+  ]);
+
+  const handleMobileCameraRandom = async () => {
+    if (!camActive) {
+      await handleStartCamera();
+    }
+    handleRandom();
+  };
+
+  const handleExitMobile = () => {
+    stopCamera();
+    navigate('/');
+  };
+
   const updateCornerFromPointer = (clientX: number, clientY: number, cornerIndex: number) => {
     const box = frameBoxRef.current;
     if (!box) return;
@@ -748,6 +907,8 @@ export function CameraWritingStudio() {
   );
 
   const visibleStrokes = activeKana.shodo.slice(0, visibleGuideCount || totalStrokes);
+  const guideLabel =
+    guideMode === 'full' ? 'Guía 100%' : guideMode === 'first' ? '1 trazo' : 'Sin guía';
   const focusLabel =
     metrics?.focusStatus === 'enfocado'
       ? 'Enfocado'
@@ -789,19 +950,90 @@ export function CameraWritingStudio() {
     </div>
   ) : null;
 
-  // Dedicated streamlined Mobile Rear-Camera Scanner Experience (strictly max 2 buttons: Random & Salir)
+  // ============================================================================
+  // MOBILE LAYOUT (< 1024px): Touch Drawing Pad (Lienzo) OR 2-Button Rear Camera
+  // ============================================================================
   if (isMobileViewport) {
     return (
-      <div className="mx-auto w-full max-w-md space-y-4 py-1">
+      <div className="mx-auto w-full max-w-md space-y-3.5 py-1">
         <video ref={videoRef} playsInline muted className="hidden" aria-hidden="true" />
         {betaToastEl}
 
-        {/* Minimal mobile header: kana prompt + syllabary toggle */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Clean mobile header: Row 1 (Input + Syllabary) & Row 2 (Kana prompt) — zero crowding at 320px */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            {/* Input mode switch: Lienzo vs Cámara */}
+            <div className="flex items-center gap-0.5 rounded-xl border border-[#eaded6] bg-white p-0.5 text-xs font-bold shadow-2xs">
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={() => handleInputSourceChange('canvas')}
+                onKeyDown={(e) => e.key === 'Enter' && handleInputSourceChange('canvas')}
+                className={[
+                  'inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 transition',
+                  inputSource === 'canvas'
+                    ? 'bg-[#6b2832] text-white'
+                    : 'text-[#2d1c1e]/65',
+                ].join(' ')}
+              >
+                <Icon name="pencil" className="h-3.5 w-3.5" />
+                <span>Lienzo</span>
+              </span>
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={() => handleInputSourceChange('camera')}
+                onKeyDown={(e) => e.key === 'Enter' && handleInputSourceChange('camera')}
+                className={[
+                  'inline-flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-lg px-3 transition',
+                  inputSource === 'camera'
+                    ? 'bg-[#6b2832] text-white'
+                    : 'text-[#2d1c1e]/65',
+                ].join(' ')}
+              >
+                <Icon name="camera" className="h-3.5 w-3.5" />
+                <span>Cámara</span>
+              </span>
+            </div>
+
+            {/* Quiet syllabary switch */}
+            <div className="flex items-center gap-0.5 rounded-xl border border-[#eaded6] bg-white p-0.5 text-xs font-bold shadow-2xs">
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={() => handleScriptChange('hiragana')}
+                onKeyDown={(e) => e.key === 'Enter' && handleScriptChange('hiragana')}
+                className={[
+                  'font-jp inline-flex min-h-[38px] min-w-[38px] cursor-pointer items-center justify-center rounded-lg px-2.5 transition',
+                  script === 'hiragana' ? 'bg-[#6b2832] text-white' : 'text-[#2d1c1e]/60',
+                ].join(' ')}
+              >
+                あ
+              </span>
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={() => handleScriptChange('katakana')}
+                onKeyDown={(e) => e.key === 'Enter' && handleScriptChange('katakana')}
+                className={[
+                  'font-jp inline-flex min-h-[38px] min-w-[38px] cursor-pointer items-center justify-center rounded-lg px-2.5 transition',
+                  script === 'katakana' ? 'bg-[#1e8289] text-white' : 'text-[#2d1c1e]/60',
+                ].join(' ')}
+              >
+                ア
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 min-w-0">
             <div
+              role="button"
+              tabIndex={0}
+              onClick={() => speakKana(activeKana.char)}
+              onKeyDown={(e) => e.key === 'Enter' && speakKana(activeKana.char)}
+              title="Toca para escuchar pronunciación"
               className={[
-                'font-jp flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border text-2xl font-bold shadow-2xs',
+                'font-jp flex h-12 w-12 shrink-0 cursor-pointer items-center justify-center rounded-2xl border text-2xl font-bold shadow-2xs active:scale-95 transition',
                 isChallengeUnrevealed
                   ? 'border-[#eaded6] bg-white text-[#2d1c1e]/35'
                   : isKatakana
@@ -811,238 +1043,424 @@ export function CameraWritingStudio() {
             >
               {isChallengeUnrevealed ? '？' : activeKana.char}
             </div>
-            <div className="min-w-0">
-              <div className="text-lg font-extrabold leading-tight text-[#2d1c1e]">
-                {activeKana.romaji}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="text-lg font-extrabold leading-tight text-[#2d1c1e]">
+                  {activeKana.romaji}
+                </span>
+                <Icon name="volume-high" className="h-3.5 w-3.5 text-[#6b2832]/50" />
               </div>
-              <p className="text-[11px] font-medium text-[#2d1c1e]/60 truncate">
-                {camActive
-                  ? compareResult
-                    ? `Resultado: ${compareResult.score}% · Toca para re-escanear`
-                    : 'Apunta al carácter escrito y mantén quieto'
-                  : 'Toca Random o el cuadro para abrir cámara'}
+              <p className="text-xs font-medium text-[#2d1c1e]/65 truncate">
+                {inputSource === 'canvas'
+                  ? `${totalStrokes} ${totalStrokes === 1 ? 'trazo' : 'trazos'} · Dibuja con tu dedo`
+                  : camActive
+                    ? compareResult
+                      ? `${compareResult.score}% · Toca para re-escanear`
+                      : 'Apunta a tu papel y mantén quieto'
+                    : 'Toca Random o el cuadro'}
               </p>
             </div>
           </div>
-
-          {/* Quiet script pill */}
-          <div className="flex items-center gap-1 rounded-xl border border-[#eaded6] bg-white p-0.5 text-xs font-bold">
-            <span
-              role="button"
-              tabIndex={0}
-              onClick={() => handleScriptChange('hiragana')}
-              onKeyDown={(e) => e.key === 'Enter' && handleScriptChange('hiragana')}
-              className={[
-                'font-jp cursor-pointer rounded-lg px-2.5 py-1.5 transition',
-                script === 'hiragana' ? 'bg-[#6b2832] text-white' : 'text-[#2d1c1e]/60',
-              ].join(' ')}
-            >
-              あ
-            </span>
-            <span
-              role="button"
-              tabIndex={0}
-              onClick={() => handleScriptChange('katakana')}
-              onKeyDown={(e) => e.key === 'Enter' && handleScriptChange('katakana')}
-              className={[
-                'font-jp cursor-pointer rounded-lg px-2.5 py-1.5 transition',
-                script === 'katakana' ? 'bg-[#1e8289] text-white' : 'text-[#2d1c1e]/60',
-              ].join(' ')}
-            >
-              ア
-            </span>
-          </div>
         </div>
 
-        {/* Square rear-camera viewfinder — tap frame to start or scan/compare */}
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => {
-            if (!camActive) {
-              void handleStart();
-            } else {
-              void handleCompare();
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              if (!camActive) void handleStart();
-              else void handleCompare();
-            }
-          }}
-          aria-label={camActive ? 'Toca para escanear y comparar tu trazo' : 'Toca para activar cámara trasera'}
-          className="relative mx-auto w-full max-w-[360px] aspect-square overflow-hidden rounded-2xl border-2 border-[#e3b8b1] bg-[#fdfbf7] shadow-sm active:scale-99 transition"
-        >
-          {camActive ? (
-            <>
-              <canvas ref={displayCanvasRef} className="block h-full w-full object-cover" />
+        {/* MOBILE LIENZO (FINGER DRAWING) */}
+        {inputSource === 'canvas' ? (
+          <>
+            <div className="relative mx-auto w-full max-w-[360px] aspect-square overflow-hidden rounded-2xl border-2 border-[#e3b8b1] bg-[#fdfbf7] shadow-sm select-none">
+              {/* Koshimei crosshair */}
               <div className="pointer-events-none absolute inset-0" aria-hidden="true">
                 <span className="absolute inset-x-0 top-1/2 border-t border-dashed border-[#6b2832]/25" />
                 <span className="absolute inset-y-0 left-1/2 border-l border-dashed border-[#6b2832]/25" />
-                <span className="absolute left-3 top-3 h-5 w-5 border-l-2 border-t-2 border-[#6b2832]/70 rounded-tl-sm" />
-                <span className="absolute right-3 top-3 h-5 w-5 border-r-2 border-t-2 border-[#6b2832]/70 rounded-tr-sm" />
-                <span className="absolute bottom-3 left-3 h-5 w-5 border-b-2 border-l-2 border-[#6b2832]/70 rounded-bl-sm" />
-                <span className="absolute bottom-3 right-3 h-5 w-5 border-b-2 border-r-2 border-[#6b2832]/70 rounded-br-sm" />
               </div>
 
-              {visibleGuideCount > 0 && (
-                <div className="pointer-events-none absolute inset-0 z-10">
-                  <KanaStrokeGuideSvg
-                    kana={activeKana}
-                    mode={mode}
-                    visibleCount={visibleGuideCount}
-                    partialFirstStroke={partialFirstStroke}
-                    showNumbers={true}
-                    showEndings={false}
-                    isRevealedOverlay={Boolean(challenge?.revealed)}
-                  />
-                </div>
+              <KanaStrokeGuideSvg
+                kana={activeKana}
+                mode={mode}
+                visibleCount={visibleGuideCount}
+                partialFirstStroke={partialFirstStroke}
+                showNumbers={true}
+                showEndings={mode === 'shodo' && showEndings}
+                focusedStroke={focusedStroke}
+                focusedEnding={focusedEnding}
+                animNonce={animNonce}
+                isRevealedOverlay={isChallengeRevealed}
+              />
+
+              <KanaDrawingCanvas
+                ref={drawingCanvasRef}
+                mode={mode}
+                onStrokeCountChange={setDrawnStrokes}
+                onFirstDraw={() => markPracticed(activeKana.char)}
+              />
+
+              {isChallengeUnrevealed && (
+                <span className="pointer-events-none absolute bottom-2.5 left-2.5 z-30 rounded-lg border border-[#e3b8b1] bg-[#fdfbf7]/95 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-[#6b2832]">
+                  {partialFirstStroke ? 'Inicio · trazo 1' : `Trazo 1 / ${totalStrokes}`}
+                </span>
               )}
 
-              {compareResult && (
-                <div className="absolute inset-x-3 top-3 z-20 flex items-center justify-between gap-2 rounded-xl border border-[#eaded6] bg-white/95 px-3 py-1.5 shadow-sm backdrop-blur-xs">
-                  <span
-                    className={[
-                      'text-sm font-extrabold',
-                      compareResult.score >= 80
-                        ? 'text-emerald-700'
-                        : compareResult.score >= 55
-                          ? 'text-[#6b2832]'
-                          : 'text-amber-700',
-                    ].join(' ')}
-                  >
-                    {compareResult.score}%
-                  </span>
-                  <span className="truncate text-[11px] font-medium text-[#2d1c1e]/80">
+              {drawnStrokes > 0 && (
+                <span className="pointer-events-none absolute bottom-2.5 right-3 z-30 font-mono text-xs font-bold text-[#6b2832]/65">
+                  {drawnStrokes} / {totalStrokes}
+                </span>
+              )}
+            </div>
+
+            {/* Compact mobile drawing tools */}
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMode((m) => (m === 'shodo' ? 'normal' : 'shodo'))}
+                className="min-h-[40px] rounded-xl border border-[#eaded6] bg-white px-3 text-xs font-semibold text-[#6b2832] active:scale-95"
+              >
+                {mode === 'shodo' ? 'Shodō · 書道' : 'Normal'}
+              </button>
+              <button
+                type="button"
+                onClick={handleAnimate}
+                className="min-h-[40px] rounded-xl border border-[#eaded6] bg-white px-3 text-xs font-semibold text-[#2d1c1e] active:scale-95"
+              >
+                Animar
+              </button>
+              {isChallengeUnrevealed && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChallenge({ revealed: true, hintStrokes: totalStrokes });
+                    setAnimNonce((n) => n + 1);
+                  }}
+                  className="min-h-[40px] rounded-xl border border-[#6b2832] bg-[#fbf0ec] px-3 text-xs font-bold text-[#6b2832] active:scale-95"
+                >
+                  Completar
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => drawingCanvasRef.current?.undo()}
+                disabled={drawnStrokes === 0}
+                className="min-h-[40px] rounded-xl border border-[#eaded6] bg-white px-3 text-xs font-semibold text-[#2d1c1e] disabled:opacity-35 active:scale-95"
+              >
+                Deshacer
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  clearDrawingCanvas();
+                  setCompareResult(null);
+                }}
+                disabled={drawnStrokes === 0}
+                className="min-h-[40px] rounded-xl border border-[#eaded6] bg-white px-3 text-xs font-semibold text-[#2d1c1e] disabled:opacity-35 active:scale-95"
+              >
+                Limpiar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCompare()}
+                disabled={drawnStrokes === 0 || busyAction !== null}
+                className="min-h-[40px] rounded-xl border border-[#6b2832]/40 bg-[#fbf0ec] px-3 text-xs font-bold text-[#6b2832] disabled:opacity-35 active:scale-95"
+              >
+                Comparar
+              </button>
+            </div>
+
+            {compareResult && (
+              <div className="bg-washi flex items-center gap-3 rounded-2xl border border-[#eaded6] p-3 shadow-2xs">
+                <img
+                  src={compareResult.overlayDataUrl}
+                  alt="Comparación de trazos"
+                  className="h-20 w-20 shrink-0 rounded-xl border border-[#eaded6]"
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="text-xs font-bold text-[#6b2832]">
+                    {activeKana.char} ({activeKana.romaji}) · {compareResult.score}%
+                  </div>
+                  <p className="text-[11px] text-[#2d1c1e]/75 leading-snug">
                     {compareResult.feedback}
-                  </span>
+                  </p>
+                  <div className="flex items-center gap-2.5 text-[10px] font-semibold text-[#2d1c1e]/65">
+                    <span className="inline-flex items-center gap-1">
+                      <i className="h-2 w-2 rounded-xs bg-[#15803d]" /> Acierto
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <i className="h-2 w-2 rounded-xs bg-[#9e3444]" /> Modelo
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Primary Mobile Bottom Actions: Random + Silabario */}
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <button
+                type="button"
+                onClick={handleRandom}
+                className={[
+                  'min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold text-white active:scale-98',
+                  isKatakana ? 'btn-game-asagi' : 'btn-game-primary',
+                ].join(' ')}
+              >
+                <Icon name="shuffle" className="h-4 w-4" />
+                <span>Random</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setMobileShowDeck((v) => !v)}
+                className="min-h-[48px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#eaded6] bg-white px-4 text-sm font-bold text-[#6b2832] hover:bg-[#faf4f2] transition active:scale-98"
+              >
+                <Icon name="book-open" className="h-4 w-4" />
+                <span>{mobileShowDeck ? 'Ocultar' : 'Silabario'}</span>
+              </button>
+            </div>
+
+            {mobileShowDeck && (
+              <div className="bg-washi rounded-2xl border border-[#eaded6] p-3.5 shadow-2xs">
+                <KanaSyllabaryDeck
+                  script={script}
+                  group={group}
+                  rowFilter={rowFilter}
+                  activeChar={activeKana.char}
+                  hideActiveSelection={isChallengeUnrevealed}
+                  practicedChars={practicedChars}
+                  poolCount={activePool.length}
+                  onGroupChange={handleGroupChange}
+                  onRowFilterChange={handleRowFilterChange}
+                  onSelectKana={handleSelectKana}
+                />
+              </div>
+            )}
+          </>
+        ) : (
+          /* MOBILE CÁMARA: Streamlined Rear-Camera Scanner with STRICTLY 2 buttons (Random & Salir) */
+          <>
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                if (!camActive) void handleStartCamera();
+                else void handleCompare();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  if (!camActive) void handleStartCamera();
+                  else void handleCompare();
+                }
+              }}
+              aria-label={camActive ? 'Toca para escanear y comparar tu trazo' : 'Toca para activar cámara trasera'}
+              className="relative mx-auto w-full max-w-[360px] aspect-square overflow-hidden rounded-2xl border-2 border-[#e3b8b1] bg-[#fdfbf7] shadow-sm active:scale-99 transition"
+            >
+              {camActive ? (
+                <>
+                  <canvas ref={displayCanvasRef} className="block h-full w-full object-cover" />
+                  <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+                    <span className="absolute inset-x-0 top-1/2 border-t border-dashed border-[#6b2832]/25" />
+                    <span className="absolute inset-y-0 left-1/2 border-l border-dashed border-[#6b2832]/25" />
+                    <span className="absolute left-3 top-3 h-5 w-5 border-l-2 border-t-2 border-[#6b2832]/70 rounded-tl-sm" />
+                    <span className="absolute right-3 top-3 h-5 w-5 border-r-2 border-t-2 border-[#6b2832]/70 rounded-tr-sm" />
+                    <span className="absolute bottom-3 left-3 h-5 w-5 border-b-2 border-l-2 border-[#6b2832]/70 rounded-bl-sm" />
+                    <span className="absolute bottom-3 right-3 h-5 w-5 border-b-2 border-r-2 border-[#6b2832]/70 rounded-br-sm" />
+                  </div>
+
+                  {visibleGuideCount > 0 && (
+                    <div className="pointer-events-none absolute inset-0 z-10">
+                      <KanaStrokeGuideSvg
+                        kana={activeKana}
+                        mode={mode}
+                        visibleCount={visibleGuideCount}
+                        partialFirstStroke={partialFirstStroke}
+                        showNumbers={true}
+                        showEndings={false}
+                        isRevealedOverlay={isChallengeRevealed}
+                      />
+                    </div>
+                  )}
+
+                  {compareResult && (
+                    <div className="absolute inset-x-3 top-3 z-20 flex items-center justify-between gap-2 rounded-xl border border-[#eaded6] bg-white/95 px-3 py-1.5 shadow-sm backdrop-blur-xs">
+                      <span
+                        className={[
+                          'text-sm font-extrabold',
+                          compareResult.score >= 80
+                            ? 'text-emerald-700'
+                            : compareResult.score >= 55
+                              ? 'text-[#6b2832]'
+                              : 'text-amber-700',
+                        ].join(' ')}
+                      >
+                        {compareResult.score}%
+                      </span>
+                      <span className="truncate text-[11px] font-medium text-[#2d1c1e]/80">
+                        {compareResult.feedback}
+                      </span>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#eaded6] bg-white text-[#6b2832]">
+                    <Icon name="camera" className="h-6 w-6" />
+                  </div>
+                  <p className="text-sm font-bold text-[#6b2832]">Toca aquí para abrir la cámara</p>
+                  <p className="text-xs text-[#2d1c1e]/60">
+                    Usa la cámara trasera apuntando a tu papel para leer tu trazo.
+                  </p>
                 </div>
               )}
-            </>
-          ) : (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
-              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#eaded6] bg-white text-[#6b2832]">
-                <Icon name="camera" className="h-6 w-6" />
-              </div>
-              <p className="text-sm font-bold text-[#6b2832]">Toca aquí para abrir la cámara</p>
-              <p className="text-xs text-[#2d1c1e]/60">
-                Usa la cámara trasera apuntando a tu papel para leer tu trazo.
-              </p>
             </div>
-          )}
-        </div>
 
-        {/* Compact visual diff card on mobile after scan (no extra buttons) */}
-        {compareResult && (
-          <div className="bg-washi flex items-center gap-3 rounded-2xl border border-[#eaded6] p-3 shadow-2xs">
-            <img
-              src={compareResult.overlayDataUrl}
-              alt="Comparación de trazos"
-              className="h-20 w-20 shrink-0 rounded-xl border border-[#eaded6]"
-            />
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="text-xs font-bold text-[#6b2832]">
-                {activeKana.char} ({activeKana.romaji}) · {compareResult.score}%
+            {compareResult && (
+              <div className="bg-washi flex items-center gap-3 rounded-2xl border border-[#eaded6] p-3 shadow-2xs">
+                <img
+                  src={compareResult.overlayDataUrl}
+                  alt="Comparación de trazos"
+                  className="h-20 w-20 shrink-0 rounded-xl border border-[#eaded6]"
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="text-xs font-bold text-[#6b2832]">
+                    {activeKana.char} ({activeKana.romaji}) · {compareResult.score}%
+                  </div>
+                  <p className="text-[11px] text-[#2d1c1e]/75 leading-snug">
+                    Precisión {compareResult.precision}% · Cobertura {compareResult.coverage}%
+                  </p>
+                  <div className="flex items-center gap-2.5 text-[10px] font-semibold text-[#2d1c1e]/65">
+                    <span className="inline-flex items-center gap-1">
+                      <i className="h-2 w-2 rounded-xs bg-[#15803d]" /> Acierto
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <i className="h-2 w-2 rounded-xs bg-[#9e3444]" /> Modelo
+                    </span>
+                  </div>
+                </div>
               </div>
-              <p className="text-[11px] text-[#2d1c1e]/75 leading-snug">
-                Precisión {compareResult.precision}% · Cobertura {compareResult.coverage}%
+            )}
+
+            {camError && (
+              <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800">
+                {camError}
               </p>
-              <div className="flex items-center gap-2.5 text-[10px] font-semibold text-[#2d1c1e]/65">
-                <span className="inline-flex items-center gap-1">
-                  <i className="h-2 w-2 rounded-xs bg-[#15803d]" /> Acierto
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <i className="h-2 w-2 rounded-xs bg-[#9e3444]" /> Modelo
-                </span>
-              </div>
+            )}
+
+            {/* STRICTLY 2 BUTTONS ON MOBILE CAMERA: Random & Salir */}
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleMobileCameraRandom()}
+                disabled={busyAction !== null}
+                className={[
+                  'min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold text-white active:scale-98 disabled:opacity-50',
+                  isKatakana ? 'btn-game-asagi' : 'btn-game-primary',
+                ].join(' ')}
+              >
+                <Icon name="shuffle" className="h-4 w-4" />
+                <span>Random</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleExitMobile}
+                className="min-h-[48px] inline-flex items-center justify-center rounded-xl border border-[#eaded6] bg-white px-4 text-sm font-bold text-[#6b2832] hover:bg-[#faf4f2] transition active:scale-98"
+              >
+                Salir
+              </button>
             </div>
-          </div>
+          </>
         )}
-
-        {camError && (
-          <p className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800">
-            {camError}
-          </p>
-        )}
-
-        {/* STRICTLY 2 BUTTONS ON MOBILE: Random & Salir */}
-        <div className="grid grid-cols-2 gap-3 pt-1">
-          <button
-            type="button"
-            onClick={() => void handleMobileRandom()}
-            disabled={busyAction !== null}
-            className={[
-              'min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold text-white active:scale-98 disabled:opacity-50',
-              isKatakana ? 'btn-game-asagi' : 'btn-game-primary',
-            ].join(' ')}
-          >
-            <Icon name="shuffle" className="h-4 w-4" />
-            <span>Random</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleExitMobile}
-            className="min-h-[48px] inline-flex items-center justify-center rounded-xl border border-[#eaded6] bg-white px-4 text-sm font-bold text-[#6b2832] hover:bg-[#faf4f2] transition active:scale-98"
-          >
-            Salir
-          </button>
-        </div>
       </div>
     );
   }
 
+  // ============================================================================
+  // DESKTOP LAYOUT (>= 1024px): Lienzo (Mouse / Stylus) & Cámara (C920 + Tapete)
+  // ============================================================================
   return (
     <div className="w-full max-w-6xl mx-auto space-y-5 py-1">
-      {/* Backing hidden video stream element */}
       <video ref={videoRef} playsInline muted className="hidden" aria-hidden="true" />
       {betaToastEl}
 
-      {/* Compact editorial header directly on global Seigaiha background (no giant wrapper card) */}
+      {/* Editorial header directly on Seigaiha background */}
       <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#eaded6] pb-3">
         <div>
           <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#6b2832]/65">
-            Caligrafía con cámara · 100% en navegador
+            {inputSource === 'canvas'
+              ? 'Dibujo libre · Mouse, lápiz óptico o táctil'
+              : 'Caligrafía con cámara · 100% en navegador'}
           </span>
           <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#6b2832]">
-            Escritura en Papel y Tapete
+            Práctica de Escritura y Shodō
           </h1>
         </div>
 
-        {/* Syllabary switcher (Hiragana Wine / Katakana Asagi) */}
-        <div className="flex items-center gap-1.5 rounded-xl border border-[#eaded6] bg-white/90 p-1 shadow-2xs">
-          <button
-            type="button"
-            onClick={() => handleScriptChange('hiragana')}
-            aria-pressed={script === 'hiragana'}
-            className={[
-              'font-jp min-h-[38px] rounded-lg px-3.5 text-sm font-bold transition-all active:scale-98',
-              script === 'hiragana'
-                ? 'bg-[#6b2832] text-white shadow-xs'
-                : 'text-[#2d1c1e]/70 hover:text-[#6b2832]',
-            ].join(' ')}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Input Source Switcher: Lienzo vs Cámara */}
+          <div
+            className="flex items-center gap-1 rounded-xl border border-[#eaded6] bg-white/90 p-1 shadow-2xs"
+            role="group"
+            aria-label="Método de entrada"
           >
-            ひらがな
-          </button>
-          <button
-            type="button"
-            onClick={() => handleScriptChange('katakana')}
-            aria-pressed={script === 'katakana'}
-            className={[
-              'font-jp min-h-[38px] rounded-lg px-3.5 text-sm font-bold transition-all active:scale-98',
-              script === 'katakana'
-                ? 'bg-[#1e8289] text-white shadow-xs'
-                : 'text-[#2d1c1e]/70 hover:text-[#1e8289]',
-            ].join(' ')}
-          >
-            カタカナ
-          </button>
+            <button
+              type="button"
+              onClick={() => handleInputSourceChange('canvas')}
+              aria-pressed={inputSource === 'canvas'}
+              className={[
+                'min-h-[38px] inline-flex items-center gap-1.5 rounded-lg px-3 text-xs font-bold transition-all active:scale-98',
+                inputSource === 'canvas'
+                  ? 'bg-[#6b2832] text-white shadow-xs'
+                  : 'text-[#2d1c1e]/70 hover:text-[#6b2832]',
+              ].join(' ')}
+            >
+              <Icon name="pencil" className="h-3.5 w-3.5" />
+              <span>Lienzo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleInputSourceChange('camera')}
+              aria-pressed={inputSource === 'camera'}
+              className={[
+                'min-h-[38px] inline-flex items-center gap-1.5 rounded-lg px-3 text-xs font-bold transition-all active:scale-98',
+                inputSource === 'camera'
+                  ? 'bg-[#6b2832] text-white shadow-xs'
+                  : 'text-[#2d1c1e]/70 hover:text-[#6b2832]',
+              ].join(' ')}
+            >
+              <Icon name="camera" className="h-3.5 w-3.5" />
+              <span>Cámara</span>
+            </button>
+          </div>
+
+          {/* Syllabary switcher (Hiragana Wine / Katakana Asagi) */}
+          <div className="flex items-center gap-1 rounded-xl border border-[#eaded6] bg-white/90 p-1 shadow-2xs">
+            <button
+              type="button"
+              onClick={() => handleScriptChange('hiragana')}
+              aria-pressed={script === 'hiragana'}
+              className={[
+                'font-jp min-h-[38px] rounded-lg px-3.5 text-sm font-bold transition-all active:scale-98',
+                script === 'hiragana'
+                  ? 'bg-[#6b2832] text-white shadow-xs'
+                  : 'text-[#2d1c1e]/70 hover:text-[#6b2832]',
+              ].join(' ')}
+            >
+              ひらがな
+            </button>
+            <button
+              type="button"
+              onClick={() => handleScriptChange('katakana')}
+              aria-pressed={script === 'katakana'}
+              className={[
+                'font-jp min-h-[38px] rounded-lg px-3.5 text-sm font-bold transition-all active:scale-98',
+                script === 'katakana'
+                  ? 'bg-[#1e8289] text-white shadow-xs'
+                  : 'text-[#2d1c1e]/70 hover:text-[#1e8289]',
+              ].join(' ')}
+            >
+              カタカナ
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Main asymmetric grid — centered single column during Random until compared, then side-by-side without scrolling */}
+      {/* Main asymmetric grid — centered on Random until compared, then side-by-side without scrolling */}
       <div
         className={
           showRightColumn
@@ -1050,12 +1468,12 @@ export function CameraWritingStudio() {
             : 'mx-auto grid w-full max-w-2xl grid-cols-1 gap-5'
         }
       >
-        {/* LEFT COLUMN: Camera Practice Stage */}
+        {/* LEFT COLUMN: Interactive Lienzo OR Live Overhead Camera */}
         <section
           className={showRightColumn ? 'lg:col-span-7 space-y-4 min-w-0' : 'space-y-4 min-w-0'}
-          aria-label="Visor de práctica con cámara"
+          aria-label={inputSource === 'canvas' ? 'Lienzo de práctica' : 'Visor de práctica con cámara'}
         >
-          {/* Active kana identity + Normal / Shodo mode switch */}
+          {/* Active kana identity + Normal / Shodo toggle */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <div
@@ -1091,7 +1509,7 @@ export function CameraWritingStudio() {
                   {isChallengeUnrevealed
                     ? `Reto · 1 de ${totalStrokes} trazos`
                     : `${totalStrokes} ${totalStrokes === 1 ? 'trazo' : 'trazos'}${
-                        camActive && hasGrid
+                        inputSource === 'camera' && camActive && hasGrid
                           ? ` · Cuadro ${config.activeCell[0] + 1},${config.activeCell[1] + 1}`
                           : ''
                       }`}
@@ -1136,243 +1554,403 @@ export function CameraWritingStudio() {
             </div>
           </div>
 
-          {/* Live camera view tabs */}
-          {camActive && (
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Vista de cámara">
-              <button
-                type="button"
-                onClick={() => setView('desk')}
-                className={[
-                  'min-h-[36px] rounded-xl border px-3 text-xs font-semibold transition-all active:scale-98',
-                  view === 'desk'
-                    ? 'border-[#6b2832]/40 bg-[#fbf0ec] text-[#6b2832]'
-                    : 'border-[#eaded6] bg-white text-[#2d1c1e]/70 hover:border-[#dfc3be]',
-                ].join(' ')}
-              >
-                Escritorio y marco
-              </button>
-              <button
-                type="button"
-                onClick={() => setView('paper')}
-                className={[
-                  'min-h-[36px] rounded-xl border px-3 text-xs font-semibold transition-all active:scale-98',
-                  view === 'paper'
-                    ? 'border-[#6b2832]/40 bg-[#fbf0ec] text-[#6b2832]'
-                    : 'border-[#eaded6] bg-white text-[#2d1c1e]/70 hover:border-[#dfc3be]',
-                ].join(' ')}
-              >
-                {hasGrid
-                  ? `Cuadro (${config.activeCell[0] + 1},${config.activeCell[1] + 1})`
-                  : 'Hoja 1:1'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setView('ink')}
-                className={[
-                  'min-h-[36px] rounded-xl border px-3 text-xs font-semibold transition-all active:scale-98',
-                  view === 'ink'
-                    ? 'border-[#6b2832]/40 bg-[#fbf0ec] text-[#6b2832]'
-                    : 'border-[#eaded6] bg-white text-[#2d1c1e]/70 hover:border-[#dfc3be]',
-                ].join(' ')}
-              >
-                Tinta en vivo
-              </button>
+          {/* VIEWPORT: Interactive Drawing Pad (Lienzo) OR Live Camera */}
+          {inputSource === 'canvas' ? (
+            <div className="rounded-2xl border border-[#eaded6] bg-[#f4ece5] p-3 sm:p-4 flex justify-center">
+              <div className="relative w-full max-w-[440px] aspect-square overflow-hidden rounded-xl border border-[#e3d5cc] bg-[#fdfbf7] shadow-2xs select-none">
+                {/* Japanese Koshimei 4-quadrant guide */}
+                <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+                  <span className="absolute inset-x-0 top-1/2 border-t border-dashed border-[#6b2832]/25" />
+                  <span className="absolute inset-y-0 left-1/2 border-l border-dashed border-[#6b2832]/25" />
+                  <span className="absolute inset-[10%] border border-[#6b2832]/10" />
+                </div>
+
+                <KanaStrokeGuideSvg
+                  kana={activeKana}
+                  mode={mode}
+                  visibleCount={visibleGuideCount}
+                  partialFirstStroke={partialFirstStroke}
+                  showNumbers={true}
+                  showEndings={mode === 'shodo' && showEndings}
+                  focusedStroke={focusedStroke}
+                  focusedEnding={focusedEnding}
+                  animNonce={animNonce}
+                  isRevealedOverlay={isChallengeRevealed}
+                />
+
+                <KanaDrawingCanvas
+                  ref={drawingCanvasRef}
+                  mode={mode}
+                  onStrokeCountChange={setDrawnStrokes}
+                  onFirstDraw={() => markPracticed(activeKana.char)}
+                />
+
+                {isChallengeUnrevealed && (
+                  <span className="pointer-events-none absolute bottom-2.5 left-2.5 z-30 rounded-lg border border-[#e3b8b1] bg-[#fdfbf7]/95 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[#6b2832]">
+                    {partialFirstStroke ? 'Inicio · trazo 1' : `Ejemplo · trazo 1 / ${totalStrokes}`}
+                  </span>
+                )}
+                {isChallengeRevealed && (
+                  <span className="pointer-events-none absolute bottom-2.5 left-2.5 z-30 rounded-lg border border-[#6b2832] bg-[#fdfbf7]/95 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[#6b2832]">
+                    Comparando
+                  </span>
+                )}
+                {drawnStrokes > 0 && (
+                  <span className="pointer-events-none absolute bottom-2.5 right-3 z-30 font-mono text-xs font-bold text-[#6b2832]/65">
+                    {drawnStrokes} / {totalStrokes}
+                  </span>
+                )}
+              </div>
             </div>
-          )}
-
-          {/* Pixel-exact Camera Frame (natural aspect ratio on Desk, exact 1:1 square on Paper/Ink) */}
-          <div className="rounded-2xl border border-[#eaded6] bg-[#f4ece5] p-2.5 sm:p-3.5 flex justify-center">
-            <div
-              ref={frameBoxRef}
-              onPointerMove={(e) => {
-                if (draggingCorner !== null) {
-                  updateCornerFromPointer(e.clientX, e.clientY, draggingCorner);
-                }
-              }}
-              onPointerUp={() => setDraggingCorner(null)}
-              onPointerCancel={() => setDraggingCorner(null)}
-              className={[
-                'relative overflow-hidden rounded-xl border border-[#e3d5cc] bg-[#fdfbf7] select-none touch-none',
-                !camActive
-                  ? 'w-full aspect-video'
-                  : view === 'desk'
-                    ? 'w-full h-auto'
-                    : 'w-full max-w-[440px] aspect-square',
-              ].join(' ')}
-            >
-              {camActive ? (
-                <>
-                  <canvas
-                    ref={displayCanvasRef}
-                    className={
+          ) : (
+            <>
+              {camActive && (
+                <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Vista de cámara">
+                  <button
+                    type="button"
+                    onClick={() => setView('desk')}
+                    className={[
+                      'min-h-[36px] rounded-xl border px-3 text-xs font-semibold transition-all active:scale-98',
                       view === 'desk'
-                        ? 'block w-full h-auto'
-                        : 'block w-full h-full object-contain'
-                    }
-                  />
-
-                  {/* Clickable perspective mat grid + 4 draggable corner handles */}
-                  {view === 'desk' && (
-                    <svg
-                      viewBox="0 0 100 100"
-                      preserveAspectRatio="none"
-                      className="absolute inset-0 h-full w-full z-10"
-                      aria-label="Cuadrícula del tapete"
-                    >
-                      {projectedCells.map((cell) => {
-                        const isSel =
-                          cell.col === config.activeCell[0] && cell.row === config.activeCell[1];
-                        const pts = cell.points.map(([x, y]) => `${x * 100},${y * 100}`).join(' ');
-                        return (
-                          <polygon
-                            key={`cell-${cell.col}-${cell.row}`}
-                            points={pts}
-                            fill={
-                              isSel ? 'rgba(107, 40, 50, 0.22)' : 'rgba(107, 40, 50, 0.03)'
-                            }
-                            stroke={isSel ? '#6b2832' : 'rgba(107, 40, 50, 0.45)'}
-                            strokeWidth={isSel ? 0.55 : 0.25}
-                            className="cursor-pointer transition-colors hover:fill-[#6b2832]/15"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (draggingCorner !== null) return;
-                              updateConfig({ activeCell: [cell.col, cell.row] });
-                              setCompareResult(null);
-                            }}
-                          />
-                        );
-                      })}
-                      <polygon
-                        points={config.corners.map(([x, y]) => `${x * 100},${y * 100}`).join(' ')}
-                        fill="none"
-                        stroke="#6b2832"
-                        strokeWidth="0.45"
-                        strokeDasharray="1.6 1.2"
-                        pointerEvents="none"
-                      />
-                    </svg>
-                  )}
-
-                  {view === 'desk' &&
-                    config.corners.map(([x, y], idx) => (
-                      <button
-                        key={`c-${idx}`}
-                        type="button"
-                        style={{ left: `${x * 100}%`, top: `${y * 100}%` }}
-                        onPointerDown={(e) => {
-                          e.stopPropagation();
-                          e.currentTarget.setPointerCapture(e.pointerId);
-                          setDraggingCorner(idx);
-                        }}
-                        aria-label={`Esquina ${idx + 1} del tapete`}
-                        className={[
-                          'absolute z-20 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 text-xs font-bold shadow-sm transition-colors touch-none',
-                          draggingCorner === idx
-                            ? 'border-[#6b2832] bg-[#6b2832] text-white cursor-grabbing'
-                            : 'border-[#6b2832] bg-[#fdfbf7] text-[#6b2832] hover:bg-[#6b2832] hover:text-white cursor-grab',
-                        ].join(' ')}
-                      >
-                        {idx + 1}
-                      </button>
-                    ))}
-
-                  {/* Koshimei 4-quadrant guide + SVG stroke guide on 1:1 views */}
-                  {(view === 'paper' || view === 'ink') && (
-                    <>
-                      <div className="pointer-events-none absolute inset-0" aria-hidden="true">
-                        <span className="absolute inset-x-0 top-1/2 border-t border-dashed border-[#6b2832]/25" />
-                        <span className="absolute inset-y-0 left-1/2 border-l border-dashed border-[#6b2832]/25" />
-                      </div>
-                      {visibleGuideCount > 0 && (
-                        <div className="pointer-events-none absolute inset-0 z-10">
-                          <KanaStrokeGuideSvg
-                            kana={activeKana}
-                            mode={mode}
-                            visibleCount={visibleGuideCount}
-                            partialFirstStroke={partialFirstStroke}
-                            showNumbers={true}
-                            showEndings={mode === 'shodo' && showEndings}
-                            focusedStroke={focusedStroke}
-                            focusedEnding={focusedEnding}
-                            isRevealedOverlay={Boolean(challenge?.revealed)}
-                          />
-                        </div>
-                      )}
-                      {isChallengeUnrevealed && (
-                        <span className="pointer-events-none absolute bottom-2.5 left-2.5 z-20 rounded-lg border border-[#e3b8b1] bg-[#fdfbf7]/95 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[#6b2832]">
-                          {partialFirstStroke
-                            ? 'Inicio · trazo 1'
-                            : `Ejemplo · trazo 1 / ${totalStrokes}`}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </>
-              ) : (
-                <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#eaded6] bg-white text-[#6b2832]/70 shadow-2xs">
-                    <Icon name="camera" className="h-6 w-6" />
-                  </div>
-                  <p className="text-sm font-bold text-[#6b2832]">
-                    {isSupported ? 'Cámara en espera' : 'Cámara no disponible'}
-                  </p>
-                  <p className="max-w-xs text-xs text-[#2d1c1e]/65">
-                    {isSupported
-                      ? 'Todo el análisis corre en tu navegador. Tu cámara se apaga automáticamente al salir.'
-                      : 'Abre KanaQuest por HTTPS o localhost para permitir acceso a la cámara.'}
-                  </p>
+                        ? 'border-[#6b2832]/40 bg-[#fbf0ec] text-[#6b2832]'
+                        : 'border-[#eaded6] bg-white text-[#2d1c1e]/70 hover:border-[#dfc3be]',
+                    ].join(' ')}
+                  >
+                    Escritorio y marco
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setView('paper')}
+                    className={[
+                      'min-h-[36px] rounded-xl border px-3 text-xs font-semibold transition-all active:scale-98',
+                      view === 'paper'
+                        ? 'border-[#6b2832]/40 bg-[#fbf0ec] text-[#6b2832]'
+                        : 'border-[#eaded6] bg-white text-[#2d1c1e]/70 hover:border-[#dfc3be]',
+                    ].join(' ')}
+                  >
+                    {hasGrid
+                      ? `Cuadro (${config.activeCell[0] + 1},${config.activeCell[1] + 1})`
+                      : 'Hoja 1:1'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setView('ink')}
+                    className={[
+                      'min-h-[36px] rounded-xl border px-3 text-xs font-semibold transition-all active:scale-98',
+                      view === 'ink'
+                        ? 'border-[#6b2832]/40 bg-[#fbf0ec] text-[#6b2832]'
+                        : 'border-[#eaded6] bg-white text-[#2d1c1e]/70 hover:border-[#dfc3be]',
+                    ].join(' ')}
+                  >
+                    Tinta en vivo
+                  </button>
                 </div>
               )}
-            </div>
-          </div>
 
-          {/* Live optical telemetry strip */}
-          {camActive && metrics && (
-            <div className="grid grid-cols-3 gap-2 rounded-2xl border border-[#eaded6] bg-washi px-3.5 py-2.5 shadow-2xs">
-              <div className="min-w-0">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-[#2d1c1e]/50">
-                  Enfoque
-                </div>
+              <div className="rounded-2xl border border-[#eaded6] bg-[#f4ece5] p-2.5 sm:p-3.5 flex justify-center">
                 <div
+                  ref={frameBoxRef}
+                  onPointerMove={(e) => {
+                    if (draggingCorner !== null) {
+                      updateCornerFromPointer(e.clientX, e.clientY, draggingCorner);
+                    }
+                  }}
+                  onPointerUp={() => setDraggingCorner(null)}
+                  onPointerCancel={() => setDraggingCorner(null)}
                   className={[
-                    'truncate text-xs font-bold',
-                    metrics.focusStatus === 'enfocado'
-                      ? 'text-emerald-700'
-                      : metrics.focusStatus === 'aceptable'
-                        ? 'text-amber-700'
-                        : 'text-rose-700',
+                    'relative overflow-hidden rounded-xl border border-[#e3d5cc] bg-[#fdfbf7] select-none touch-none',
+                    !camActive
+                      ? 'w-full aspect-video'
+                      : view === 'desk'
+                        ? 'w-full h-auto'
+                        : 'w-full max-w-[440px] aspect-square',
                   ].join(' ')}
                 >
-                  {focusLabel} · {metrics.sharpnessScore}%
+                  {camActive ? (
+                    <>
+                      <canvas
+                        ref={displayCanvasRef}
+                        className={
+                          view === 'desk'
+                            ? 'block w-full h-auto'
+                            : 'block w-full h-full object-contain'
+                        }
+                      />
+
+                      {view === 'desk' && (
+                        <svg
+                          viewBox="0 0 100 100"
+                          preserveAspectRatio="none"
+                          className="absolute inset-0 h-full w-full z-10"
+                          aria-label="Cuadrícula del tapete"
+                        >
+                          {projectedCells.map((cell) => {
+                            const isSel =
+                              cell.col === config.activeCell[0] && cell.row === config.activeCell[1];
+                            const pts = cell.points.map(([x, y]) => `${x * 100},${y * 100}`).join(' ');
+                            return (
+                              <polygon
+                                key={`cell-${cell.col}-${cell.row}`}
+                                points={pts}
+                                fill={
+                                  isSel ? 'rgba(107, 40, 50, 0.22)' : 'rgba(107, 40, 50, 0.03)'
+                                }
+                                stroke={isSel ? '#6b2832' : 'rgba(107, 40, 50, 0.45)'}
+                                strokeWidth={isSel ? 0.55 : 0.25}
+                                className="cursor-pointer transition-colors hover:fill-[#6b2832]/15"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (draggingCorner !== null) return;
+                                  updateConfig({ activeCell: [cell.col, cell.row] });
+                                  setCompareResult(null);
+                                }}
+                              />
+                            );
+                          })}
+                          <polygon
+                            points={config.corners.map(([x, y]) => `${x * 100},${y * 100}`).join(' ')}
+                            fill="none"
+                            stroke="#6b2832"
+                            strokeWidth="0.45"
+                            strokeDasharray="1.6 1.2"
+                            pointerEvents="none"
+                          />
+                        </svg>
+                      )}
+
+                      {view === 'desk' &&
+                        config.corners.map(([x, y], idx) => (
+                          <button
+                            key={`c-${idx}`}
+                            type="button"
+                            style={{ left: `${x * 100}%`, top: `${y * 100}%` }}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                              setDraggingCorner(idx);
+                            }}
+                            aria-label={`Esquina ${idx + 1} del tapete`}
+                            className={[
+                              'absolute z-20 flex h-8 w-8 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 text-xs font-bold shadow-sm transition-colors touch-none',
+                              draggingCorner === idx
+                                ? 'border-[#6b2832] bg-[#6b2832] text-white cursor-grabbing'
+                                : 'border-[#6b2832] bg-[#fdfbf7] text-[#6b2832] hover:bg-[#6b2832] hover:text-white cursor-grab',
+                            ].join(' ')}
+                          >
+                            {idx + 1}
+                          </button>
+                        ))}
+
+                      {(view === 'paper' || view === 'ink') && (
+                        <>
+                          <div className="pointer-events-none absolute inset-0" aria-hidden="true">
+                            <span className="absolute inset-x-0 top-1/2 border-t border-dashed border-[#6b2832]/25" />
+                            <span className="absolute inset-y-0 left-1/2 border-l border-dashed border-[#6b2832]/25" />
+                          </div>
+                          {visibleGuideCount > 0 && (
+                            <div className="pointer-events-none absolute inset-0 z-10">
+                              <KanaStrokeGuideSvg
+                                kana={activeKana}
+                                mode={mode}
+                                visibleCount={visibleGuideCount}
+                                partialFirstStroke={partialFirstStroke}
+                                showNumbers={true}
+                                showEndings={mode === 'shodo' && showEndings}
+                                focusedStroke={focusedStroke}
+                                focusedEnding={focusedEnding}
+                                isRevealedOverlay={isChallengeRevealed}
+                              />
+                            </div>
+                          )}
+                          {isChallengeUnrevealed && (
+                            <span className="pointer-events-none absolute bottom-2.5 left-2.5 z-20 rounded-lg border border-[#e3b8b1] bg-[#fdfbf7]/95 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-[#6b2832]">
+                              {partialFirstStroke
+                                ? 'Inicio · trazo 1'
+                                : `Ejemplo · trazo 1 / ${totalStrokes}`}
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
+                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#eaded6] bg-white text-[#6b2832]/70 shadow-2xs">
+                        <Icon name="camera" className="h-6 w-6" />
+                      </div>
+                      <p className="text-sm font-bold text-[#6b2832]">
+                        {isSupported ? 'Cámara en espera' : 'Cámara no disponible'}
+                      </p>
+                      <p className="max-w-xs text-xs text-[#2d1c1e]/65">
+                        {isSupported
+                          ? 'Todo el análisis corre en tu navegador. Tu cámara se apaga automáticamente al salir.'
+                          : 'Abre KanaQuest por HTTPS o localhost para permitir acceso a la cámara.'}
+                      </p>
+                    </div>
+                  )}
                 </div>
               </div>
-              <div className="min-w-0">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-[#2d1c1e]/50">
-                  Luz
+
+              {camActive && metrics && (
+                <div className="grid grid-cols-3 gap-2 rounded-2xl border border-[#eaded6] bg-washi px-3.5 py-2.5 shadow-2xs">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#2d1c1e]/50">
+                      Enfoque
+                    </div>
+                    <div
+                      className={[
+                        'truncate text-xs font-bold',
+                        metrics.focusStatus === 'enfocado'
+                          ? 'text-emerald-700'
+                          : metrics.focusStatus === 'aceptable'
+                            ? 'text-amber-700'
+                            : 'text-rose-700',
+                      ].join(' ')}
+                    >
+                      {focusLabel} · {metrics.sharpnessScore}%
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#2d1c1e]/50">
+                      Luz
+                    </div>
+                    <div
+                      className={[
+                        'truncate text-xs font-bold',
+                        metrics.lightStatus === 'optimo' ? 'text-emerald-700' : 'text-amber-700',
+                      ].join(' ')}
+                    >
+                      {lightLabel}
+                    </div>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[#2d1c1e]/50">
+                      Tinta cuadro
+                    </div>
+                    <div className="truncate text-xs font-bold text-[#2d1c1e]">
+                      {metrics.inkPct.toFixed(1)}% · {metrics.isStable ? 'Quieto' : 'Mov.'}
+                    </div>
+                  </div>
                 </div>
-                <div
-                  className={[
-                    'truncate text-xs font-bold',
-                    metrics.lightStatus === 'optimo' ? 'text-emerald-700' : 'text-amber-700',
-                  ].join(' ')}
-                >
-                  {lightLabel}
-                </div>
-              </div>
-              <div className="min-w-0">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-[#2d1c1e]/50">
-                  Tinta cuadro
-                </div>
-                <div className="truncate text-xs font-bold text-[#2d1c1e]">
-                  {metrics.inkPct.toFixed(1)}% · {metrics.isStable ? 'Quieto' : 'Mov.'}
-                </div>
-              </div>
-            </div>
+              )}
+            </>
           )}
 
-          {/* Action bar (1 primary CTA + clean secondary buttons, all >= 44px touch height) */}
+          {/* Action Bar */}
           <div className="flex flex-wrap items-center gap-2">
-            {camActive ? (
+            {inputSource === 'canvas' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleCompare()}
+                  disabled={drawnStrokes === 0 || busyAction !== null}
+                  className={[
+                    'min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl px-5 text-xs sm:text-sm font-bold text-white active:scale-98 disabled:opacity-45',
+                    isKatakana ? 'btn-game-asagi' : 'btn-game-primary',
+                  ].join(' ')}
+                  title="Evaluar tu trazo contra el modelo (Enter)"
+                >
+                  <Icon name="check-circle" className="h-4 w-4" />
+                  <span>{busyAction === 'compare' ? 'Comparando…' : 'Comparar'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleRandom}
+                  className="min-h-[44px] inline-flex items-center gap-1.5 rounded-xl border border-[#eaded6] bg-white px-3.5 text-xs font-semibold text-[#6b2832] hover:bg-[#faf4f2] transition active:scale-98"
+                  title="Carácter al azar con 1 trazo de ejemplo (tecla R)"
+                >
+                  <Icon name="shuffle" className="h-3.5 w-3.5" />
+                  <span>Random</span>
+                </button>
+
+                {isChallengeUnrevealed ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChallenge({ revealed: true, hintStrokes: totalStrokes });
+                        setAnimNonce((n) => n + 1);
+                      }}
+                      className="min-h-[44px] rounded-xl border border-[#6b2832] bg-[#fbf0ec] px-3.5 text-xs font-bold text-[#6b2832] hover:bg-[#f4e2dc] transition active:scale-98"
+                    >
+                      Completar
+                    </button>
+                    {totalStrokes > 1 && challenge.hintStrokes < totalStrokes && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChallenge((prev) =>
+                            prev
+                              ? prev.hintStrokes + 1 >= totalStrokes
+                                ? { revealed: true, hintStrokes: totalStrokes }
+                                : { ...prev, hintStrokes: prev.hintStrokes + 1 }
+                              : null
+                          );
+                          setAnimNonce((n) => n + 1);
+                        }}
+                        className="min-h-[44px] rounded-xl border border-[#eaded6] bg-white px-3 text-xs font-semibold text-[#2d1c1e] hover:bg-[#faf4f2] transition active:scale-98"
+                      >
+                        +1 trazo
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={cycleGuideMode}
+                    className="min-h-[44px] rounded-xl border border-[#eaded6] bg-white px-3.5 text-xs font-semibold text-[#2d1c1e] hover:bg-[#faf4f2] transition active:scale-98"
+                  >
+                    {guideLabel}
+                  </button>
+                )}
+
+                {isFocusMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChallenge(null);
+                      setRightPanel('deck');
+                    }}
+                    className="min-h-[44px] rounded-xl border border-[#eaded6] bg-white px-3.5 text-xs font-semibold text-[#2d1c1e] hover:bg-[#faf4f2] transition active:scale-98"
+                  >
+                    Silabario
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleAnimate}
+                  className="min-h-[44px] rounded-xl border border-[#eaded6] bg-white px-3.5 text-xs font-semibold text-[#2d1c1e] hover:bg-[#faf4f2] transition active:scale-98"
+                  title="Animar orden de trazos (Espacio)"
+                >
+                  Animar
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => drawingCanvasRef.current?.undo()}
+                  disabled={drawnStrokes === 0}
+                  className="min-h-[44px] rounded-xl border border-[#eaded6] bg-white px-3.5 text-xs font-semibold text-[#2d1c1e] hover:bg-[#faf4f2] disabled:opacity-35 transition active:scale-98"
+                  title="Deshacer último trazo (Z)"
+                >
+                  Deshacer
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearDrawingCanvas();
+                    setCompareResult(null);
+                    setRightPanel((prev) => (prev === 'result' ? 'deck' : prev));
+                  }}
+                  disabled={drawnStrokes === 0}
+                  className="min-h-[44px] rounded-xl border border-[#eaded6] bg-white px-3.5 text-xs font-semibold text-[#2d1c1e] hover:bg-[#faf4f2] disabled:opacity-35 transition active:scale-98"
+                  title="Limpiar lienzo (C)"
+                >
+                  Limpiar
+                </button>
+              </>
+            ) : camActive ? (
               <>
                 <button
                   type="button"
@@ -1469,7 +2047,7 @@ export function CameraWritingStudio() {
 
                 <button
                   type="button"
-                  onClick={handleStop}
+                  onClick={handleStopCamera}
                   className="min-h-[44px] rounded-xl px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50 transition active:scale-98"
                 >
                   Apagar
@@ -1479,7 +2057,7 @@ export function CameraWritingStudio() {
               <>
                 <button
                   type="button"
-                  onClick={() => void handleStart()}
+                  onClick={() => void handleStartCamera()}
                   disabled={!isSupported || busyAction !== null}
                   className={[
                     'min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl px-5 text-xs sm:text-sm font-bold text-white active:scale-98 disabled:opacity-50',
@@ -1515,7 +2093,12 @@ export function CameraWritingStudio() {
                     type="button"
                     onClick={() => {
                       setFocusedEnding(null);
-                      setFocusedStroke((prev) => (prev === idx ? null : idx));
+                      if (focusedStroke === idx) {
+                        setFocusedStroke(null);
+                      } else {
+                        setFocusedStroke(idx);
+                        if (inputSource === 'canvas') setAnimNonce((n) => n + 1);
+                      }
                     }}
                     className={[
                       'min-h-[34px] inline-flex items-center gap-1.5 rounded-xl border px-2.5 text-xs font-semibold transition-all active:scale-95',
@@ -1611,7 +2194,7 @@ export function CameraWritingStudio() {
           )}
         </section>
 
-        {/* RIGHT COLUMN: Side-by-side Result (zero scroll), Calibration, or Syllabary */}
+        {/* RIGHT COLUMN: Side-by-side Result (zero scroll), Calibration (Camera only), or Syllabary */}
         {showRightColumn && (
           <aside className="lg:col-span-5 lg:sticky lg:top-4 space-y-4 min-w-0">
             {!isFocusMode && (
@@ -1633,21 +2216,23 @@ export function CameraWritingStudio() {
                     <span>Resultado · {compareResult.score}%</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightPanel === 'calibrate'}
-                  onClick={() => setRightPanel('calibrate')}
-                  className={[
-                    'min-h-[40px] inline-flex items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition-all active:scale-98',
-                    rightPanel === 'calibrate'
-                      ? 'bg-[#fbf0ec] text-[#6b2832]'
-                      : 'text-[#2d1c1e]/65 hover:text-[#6b2832]',
-                  ].join(' ')}
-                >
-                  <Icon name="sliders" className="h-3.5 w-3.5" />
-                  <span>Calibrar</span>
-                </button>
+                {inputSource === 'camera' && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={rightPanel === 'calibrate'}
+                    onClick={() => setRightPanel('calibrate')}
+                    className={[
+                      'min-h-[40px] inline-flex items-center gap-1.5 rounded-xl px-3 text-xs font-bold transition-all active:scale-98',
+                      rightPanel === 'calibrate'
+                        ? 'bg-[#fbf0ec] text-[#6b2832]'
+                        : 'text-[#2d1c1e]/65 hover:text-[#6b2832]',
+                    ].join(' ')}
+                  >
+                    <Icon name="sliders" className="h-3.5 w-3.5" />
+                    <span>Calibrar</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="tab"
@@ -1709,7 +2294,6 @@ export function CameraWritingStudio() {
                   </button>
                 </div>
 
-                {/* Compact sub-metrics bar */}
                 <div className="grid grid-cols-3 gap-2 rounded-xl border border-[#f0e4de] bg-white/80 px-3 py-2 text-center">
                   <div>
                     <div className="text-[10px] font-bold uppercase tracking-wider text-[#2d1c1e]/50">
@@ -1741,7 +2325,6 @@ export function CameraWritingStudio() {
                   {compareResult.feedback}
                 </p>
 
-                {/* Switch between visual diff and raw extracted ink */}
                 <div className="flex items-center justify-between gap-2">
                   <div className="inline-flex rounded-xl border border-[#eaded6] bg-white p-0.5">
                     <button
@@ -1805,7 +2388,6 @@ export function CameraWritingStudio() {
                   )}
                 </div>
 
-                {/* Quick flow actions so user moves seamlessly to the next kana without scrolling */}
                 <div className="flex flex-wrap items-center gap-2 border-t border-[#f0e4de] pt-3">
                   {isFocusMode ? (
                     <>
@@ -1820,7 +2402,7 @@ export function CameraWritingStudio() {
                         <Icon name="shuffle" className="h-3.5 w-3.5" />
                         <span>Siguiente Random</span>
                       </button>
-                      {hasGrid && (
+                      {inputSource === 'camera' && hasGrid && (
                         <button
                           type="button"
                           onClick={handleNextCell}
@@ -1832,14 +2414,28 @@ export function CameraWritingStudio() {
                     </>
                   ) : (
                     <>
-                      {hasGrid && (
+                      {inputSource === 'canvas' ? (
                         <button
                           type="button"
-                          onClick={handleNextCell}
+                          onClick={() => {
+                            clearDrawingCanvas();
+                            setCompareResult(null);
+                            setRightPanel('deck');
+                          }}
                           className="min-h-[40px] flex-1 rounded-xl border border-[#eaded6] bg-white px-3 text-xs font-semibold text-[#2d1c1e] hover:bg-[#faf4f2] transition active:scale-98"
                         >
-                          Sig. cuadro
+                          Limpiar y repetir
                         </button>
+                      ) : (
+                        hasGrid && (
+                          <button
+                            type="button"
+                            onClick={handleNextCell}
+                            className="min-h-[40px] flex-1 rounded-xl border border-[#eaded6] bg-white px-3 text-xs font-semibold text-[#2d1c1e] hover:bg-[#faf4f2] transition active:scale-98"
+                          >
+                            Sig. cuadro
+                          </button>
+                        )
                       )}
                       <button
                         type="button"
@@ -1852,9 +2448,8 @@ export function CameraWritingStudio() {
                   )}
                 </div>
               </div>
-            ) : rightPanel === 'calibrate' ? (
+            ) : inputSource === 'camera' && rightPanel === 'calibrate' ? (
               <div className="bg-washi rounded-2xl border border-[#eaded6] p-4 space-y-4 shadow-2xs">
-                {/* Camera device picker */}
                 {devices.length > 1 && (
                   <div className="space-y-2 border-b border-[#f0e4de] pb-3">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-[#6b2832]/70">
@@ -1886,7 +2481,6 @@ export function CameraWritingStudio() {
                   </div>
                 )}
 
-                {/* 1. Orientation & Fine Angle */}
                 <div className="space-y-2.5 border-b border-[#f0e4de] pb-3.5">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-[#6b2832]/70">
                     1 · Orientación y ángulo
@@ -1963,7 +2557,6 @@ export function CameraWritingStudio() {
                   </label>
                 </div>
 
-                {/* 2. Hardware Focus (WebRTC UVC C920) & Digital Sharpen */}
                 <div className="space-y-2.5 border-b border-[#f0e4de] pb-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-[#6b2832]/70">
@@ -2080,7 +2673,6 @@ export function CameraWritingStudio() {
                   </label>
                 </div>
 
-                {/* 3. Water Mat Red Filter, Exposure, Contrast & Ink Sensitivity */}
                 <div className="space-y-2.5 border-b border-[#f0e4de] pb-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-[10px] font-bold uppercase tracking-wider text-[#6b2832]/70">
@@ -2179,7 +2771,6 @@ export function CameraWritingStudio() {
                   </label>
                 </div>
 
-                {/* 4. Multi-cell Mat Grid */}
                 <div className="space-y-2.5">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-[#6b2832]/70">
                     4 · Cuadrícula del tapete
@@ -2290,13 +2881,7 @@ export function CameraWritingStudio() {
                   poolCount={activePool.length}
                   onGroupChange={handleGroupChange}
                   onRowFilterChange={handleRowFilterChange}
-                  onSelectKana={(item) => {
-                    setActiveChar(item.char);
-                    setChallenge(null);
-                    setCompareResult(null);
-                    setFocusedStroke(null);
-                    setFocusedEnding(null);
-                  }}
+                  onSelectKana={handleSelectKana}
                 />
               </div>
             )}

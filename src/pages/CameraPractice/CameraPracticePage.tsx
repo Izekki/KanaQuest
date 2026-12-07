@@ -3,9 +3,9 @@ import { usePageSeo } from '../../hooks/usePageSeo';
 
 export default function CameraPracticePage() {
   usePageSeo({
-    title: 'Escritura con Cámara · Hiragana y Katakana',
+    title: 'Escritura y Shodō · Hiragana y Katakana',
     description:
-      'Practica Hiragana y Katakana a mano en papel o tapete Shodō usando tu cámara web directamente en el navegador.',
+      'Practica Hiragana y Katakana dibujando con dedo, mouse o lápiz óptico, o usando tu cámara sobre papel o tapete Shodō.',
     canonicalPath: '/escritura',
   });
 
